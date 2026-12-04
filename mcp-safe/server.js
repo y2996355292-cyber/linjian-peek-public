@@ -56,6 +56,19 @@ const notes = new Map();
 const result = (value) => ({content:[{type:"text",text:JSON.stringify(value)}]});
 function makeServer(subject) {
   const server = new McpServer({name:"safe-reminder-notes",version:"0.1.0"});
+  server.tool("send_notification","Send an immediate ordinary notification to your explicitly linked phone, only when requested by you.",{title:z.string().trim().min(1).max(80),message:z.string().trim().min(1).max(400)},async ({title,message})=>{
+    const owner=process.env.LINJIAN_NOTIFICATION_SUBJECT;
+    const token=process.env.LINJIAN_NOTIFICATION_TOKEN;
+    const base=process.env.LINJIAN_NOTIFICATION_URL;
+    if(!owner || subject!==owner || !token || token.length<32 || !base) return result({ok:false,error:"phone_notification_not_configured"});
+    try {
+      const url=new URL(base);
+      if(url.protocol!=="https:" || url.username || url.password || url.search || url.hash) throw Error("invalid_url");
+      const response=await fetch(new URL("/api/notifications/send",url),{method:"POST",redirect:"error",headers:{"Content-Type":"application/json","X-Notification-Token":token},body:JSON.stringify({title,message}),signal:AbortSignal.timeout(8000)});
+      const data=await response.json();
+      return result({ok:response.ok && data.ok===true,queued:data.queued===true,delivery:"unverified"});
+    } catch { return result({ok:false,error:"notification_service_unavailable"}); }
+  });
   server.tool("list_reminders","List your temporary reminder notes. Does not read phone calendars.",{},async () =>
     result({reminders:notes.get(subject)||[],storage:"temporary; lost on restart"}));
   server.tool("add_reminder","Save a temporary reminder note. Does not schedule an alarm or send notifications.",{
