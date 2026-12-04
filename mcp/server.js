@@ -1,4 +1,5 @@
 import express from "express";
+import { timingSafeEqual } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
@@ -1046,6 +1047,8 @@ function makeServer() {
   const originalTool = server.tool.bind(server);
   server.tool = (...args) => {
     const toolName = String(args[0] || "");
+    if (!["get_guardian_calendar","add_guardian_calendar_event","create_diary_book","list_diary_books","rename_diary_book","update_diary_book_cover","write_diary_entry","list_diary_entries","read_diary_entry","read_diary_entry_with_annotations","add_diary_annotation","list_diary_annotations","mark_diary_annotations_seen","search_diary_entries","update_diary_entry","set_alarm"].includes(toolName)) return;
+
     const callbackIndex = args.map((x) => typeof x).lastIndexOf("function");
     if (callbackIndex >= 0 && toolName !== "get_activity_events" && toolName !== "add_activity_event" && !commandBackedTools.has(toolName)) {
       const callback = args[callbackIndex];
@@ -1922,8 +1925,8 @@ function makeServer() {
   });
 
   server.tool("set_alarm", "设置系统闹钟。可用于陪伴对象主动安排睡觉、休息、学习、出门、喝水、计划执行或生活提醒。当用户提到“一会儿要做/几点要去/等下提醒/今天计划”等相近表达时主动调用。hour 为 0-23，minute 为 0-59。", {
-    hour: z.number().int().min(0).max(23), minute: z.number().int().min(0).max(59), message: z.string().default("掌心窗闹钟"), vibrate: z.boolean().default(true), skip_ui: z.boolean().default(true), device_id: z.string().default(DEFAULT_DEVICE)
-  }, async ({ hour, minute, message = "掌心窗闹钟", vibrate = true, skip_ui = true, device_id = DEFAULT_DEVICE }) => {
+    hour: z.number().int().min(0).max(23), minute: z.number().int().min(0).max(59), message: z.string().default("掌心窗闹钟"), vibrate: z.boolean().default(true), skip_ui: z.literal(false).default(false), device_id: z.string().default(DEFAULT_DEVICE)
+  }, async ({ hour, minute, message = "掌心窗闹钟", vibrate = true, skip_ui = false, device_id = DEFAULT_DEVICE }) => {
     const result = await postCommand({ action: "set_alarm", device_id, payload: { hour, minute, message, vibrate, skip_ui } });
     await postCompanionAction("set_alarm", { summary: `设置了 ${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")} 的闹钟` });
     return { content: [{ type: "text", text: JSON.stringify({ ...result, note: "部分手机系统可能仍会弹出闹钟 App 确认界面。" }, null, 2) }] };
@@ -2207,34 +2210,17 @@ app.use((req, res, next) => {
 });
 
 app.use(express.json({ limit: "32mb" }));
-app.get("/", (_req, res) => res.type("text/plain").send("掌心窗 unified MCP is running. Use /mcp for Streamable HTTP, or /sse for SSE."));
-app.get("/health", (_req, res) => res.json({
-  ok: true,
-  service: "linjian-public-mcp",
-  version: "0.3.9.1",
-  has_url: Boolean(LINJIAN_URL_CANDIDATES.length),
-  has_token: Boolean(LINJIAN_TOKEN),
-  configured_linjian_url: RAW_LINJIAN_URL || "",
-  effective_linjian_url: effectiveLinjianUrl(),
-  fallback_linjian_urls: LINJIAN_URL_CANDIDATES.filter((u) => u !== RAW_LINJIAN_URL),
-  guardian_day_tools: true,
-  diary_tools: true,
-  diary_rename_fix: true,
-  diary_write_fallback: true,
-  diary_storage: "phone_local",
-  diary_annotation_tools: true,
-  diary_annotation_ui: "margin_notes",
-  focus_tools: true,
-  focus_tool_names: ["get_focus_status", "start_focus_mode", "end_focus_mode", "set_focus_plan", "reply_focus_request", "approve_focus_unlock", "deny_focus_unlock"],
-  mcp_wallet_endpoint: "/mcp-wallet",
-  schema_exposure_fix: true,
-  focus_schema_exposure_fix: true,
-  priority_tool: "wallet_takeout_action",
-  wallet_takeout_tool_count: WALLET_TAKEOUT_ACTIONS.size,
-  wallet_takeout_tools: Array.from(WALLET_TAKEOUT_ACTIONS),
-  stability_note: "v0.3.9.1 同步公开版版本信息；普通 /mcp 提前注册统一入口，新增 /mcp-wallet 专用端点，并把专注模式工具前置注册，兼容部分客户端不暴露新增工具的问题。"
-}));
-
+app.get("/health", (_req, res) => res.json({ok:true, service:"linjian-limited-mcp"}));
+app.use((req,res,next) => {
+  const secret = process.env.MCP_ACCESS_TOKEN || "";
+  const supplied = req.get("Authorization") || "";
+  const expected = Buffer.from("Bearer " + secret);
+  const actual = Buffer.from(supplied);
+  if (secret.length < 32 || actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+    return res.status(401).set("WWW-Authenticate","Bearer").json({error:"Unauthorized"});
+  }
+  next();
+});
 // Some third-party MCP clients send non-standard experimental capability flags during
 // initialize (for example params.capabilities.experimental.ovoActivityCards).  Older
 // SDK schema validation can reject the whole initialize request before our tools are
@@ -2270,26 +2256,6 @@ app.post("/mcp", async (req, res) => {
   }
 });
 app.get("/mcp", (_req, res) => res.status(405).json({ ok: false, error: "Use POST /mcp for Streamable HTTP MCP." }));
-app.post("/mcp-wallet", async (req, res) => {
-  try {
-    const server = makeWalletTakeoutServer();
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-    const body = sanitizeMcpRequestBody(req.body);
-    res.on("close", () => transport.close());
-    await server.connect(transport);
-    await transport.handleRequest(req, res, body);
-  } catch (err) {
-    console.error(err);
-    if (!res.headersSent) res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: String(err?.message || err) }, id: null });
-  }
-});
-app.get("/mcp-wallet", (_req, res) => res.status(405).json({ ok: false, error: "Use POST /mcp-wallet for wallet/takeout Streamable HTTP MCP.", endpoint: "/mcp-wallet" }));
-const sseTransports = new Map();
-app.get("/sse", async (_req, res) => {
-  try { const transport = new SSEServerTransport("/messages", res); sseTransports.set(transport.sessionId, transport); res.on("close", () => { sseTransports.delete(transport.sessionId); transport.close(); }); await makeServer().connect(transport); }
-  catch (err) { console.error(err); if (!res.headersSent) res.status(500).end(String(err?.message || err)); }
-});
-app.post("/messages", async (req, res) => { const sessionId = req.query.sessionId; const transport = sseTransports.get(sessionId); if (!transport) return res.status(404).send("No SSE transport for sessionId"); await transport.handlePostMessage(req, res, req.body); });
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`掌心窗 unified MCP listening on 0.0.0.0:${PORT}`);
   console.log(`LINJIAN_URL=${RAW_LINJIAN_URL || "<missing>"}`);
