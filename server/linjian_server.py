@@ -522,6 +522,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/notifications/send":
+            import hmac
+            token = os.environ.get("LINJIAN_NOTIFICATION_TOKEN", "")
+            device = os.environ.get("LINJIAN_NOTIFICATION_DEVICE", "").strip()
+            supplied = self.headers.get("X-Notification-Token", "")
+            if len(token) < 32 or token == self.state.token or not device or not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
+                self._json(403, {"ok": False, "error": "notification_not_authorized"}); return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 4096: raise ValueError()
+                data = self._read_json()
+                if not isinstance(data, dict) or set(data) - {"title", "message"}: raise ValueError()
+                title, message = data.get("title", "掌心窗提醒"), data.get("message")
+                if not isinstance(title, str) or not isinstance(message, str): raise ValueError()
+                title, message = title.strip(), message.strip()
+                if not 0 < len(title) <= 80 or not 0 < len(message) <= 400: raise ValueError()
+            except (ValueError, TypeError):
+                self._json(400, {"ok": False, "error": "invalid_notification"}); return
+            cmd = make_command(device, "send_notification", "", "", {"title": title, "message": message})
+            with self.state.commands_lock:
+                if any(c.get("device_id") == device and c.get("action") == "send_notification" and c.get("status") == "pending" for c in self.state.commands):
+                    self._json(429, {"ok": False, "error": "notification_pending"}); return
+                self.state.commands.append(cmd)
+                self.state.command_history[cmd.get("id", "")] = dict(cmd)
+            self._json(200, {"ok": True, "queued": True, "delivery": "unverified"}); return
         if path in ("/mcp", "/sse"):
             self._json(400, {"ok": False, "error": "LINJIAN_ERR_WRONG_SERVICE", "message": "你访问的是掌心窗 server 服务，不是 MCP 服务。请单独部署 mcp 目录，并在 MCP 客户端填写 MCP 服务域名 + /mcp 或 /sse。"})
             return
